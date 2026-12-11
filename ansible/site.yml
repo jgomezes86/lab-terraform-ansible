@@ -1,0 +1,48 @@
+- name: Preparar contenedores
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Instalar python3 (Ansible lo necesita)
+      ansible.builtin.raw: test -e /usr/bin/python3 || (apt-get update && apt-get install -y python3)
+      changed_when: false
+
+- name: Servidores web
+  hosts: web
+  tasks:
+    - name: Instalar nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+
+    - name: Página que dice quién responde
+      ansible.builtin.copy:
+        dest: /var/www/html/index.html
+        content: "<h1>Respuesta de {{ inventory_hostname }}</h1>\n"
+
+    - name: Arrancar nginx
+      ansible.builtin.shell: pgrep nginx || nginx
+      changed_when: false
+
+- name: Balanceador
+  hosts: lb
+  tasks:
+    - name: Instalar nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+
+    - name: Configuración del balanceador
+      ansible.builtin.template:
+        src: lb.conf.j2
+        dest: /etc/nginx/sites-enabled/default
+      notify: Recargar nginx
+
+    - name: Arrancar nginx
+      ansible.builtin.shell: pgrep nginx || nginx
+      changed_when: false
+
+  handlers:
+    - name: Recargar nginx
+      ansible.builtin.shell: nginx -s reload
