@@ -1,0 +1,13 @@
+[lb]
+lb1 ansible_host=${lb_ip}
+
+[web]
+%{ for name, inst in web ~}
+${name} ansible_host=${inst.public_ip} private_ip=${inst.private_ip}
+%{ endfor ~}
+
+[all:vars]
+ansible_user=ec2-user
+ansible_ssh_private_key_file=~/.ssh/lab-aws
+ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new"
+ansible_python_interpreter=/usr/bin/python3
