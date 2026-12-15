@@ -22,3 +22,9 @@ variable "web_servers" {
   type    = set(string)
   default = ["web1", "web2"]
 }
+
+variable "green_servers" {
+  description = "Servidores del entorno green (vacio = sin entorno green)"
+  type        = set(string)
+  default     = []
+}

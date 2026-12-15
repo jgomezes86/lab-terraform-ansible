@@ -1,6 +1,9 @@
+{% set active = active_color | default('blue') %}
+{% set pool = groups['green'] if active == 'green' else groups['web'] %}
+# Entorno activo: {{ active }}
 upstream backend {
     zone backend 64k;
-{% for host in groups['web'] %}
+{% for host in pool %}
     server {{ hostvars[host].private_ip }}:80;
 {% endfor %}
 }

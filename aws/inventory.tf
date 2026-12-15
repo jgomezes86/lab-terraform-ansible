@@ -9,5 +9,11 @@ resource "local_file" "inventory" {
         private_ip = inst.private_ip
       }
     }
+    green = {
+      for name, inst in aws_instance.green : name => {
+        public_ip  = inst.public_ip
+        private_ip = inst.private_ip
+      }
+    }
   })
 }

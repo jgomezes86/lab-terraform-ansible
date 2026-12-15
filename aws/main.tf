@@ -84,3 +84,13 @@ resource "aws_instance" "lb" {
 
   tags = { Name = "lab-lb", Rol = "lb" }
 }
+
+resource "aws_instance" "green" {
+  for_each               = var.green_servers
+  ami                    = data.aws_ami.al2023.id
+  instance_type          = var.instance_type
+  key_name               = aws_key_pair.lab.key_name
+  vpc_security_group_ids = [aws_security_group.web.id]
+
+  tags = { Name = "lab-${each.key}", Rol = "web", Color = "green" }
+}

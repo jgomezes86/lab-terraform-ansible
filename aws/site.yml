@@ -1,21 +1,19 @@
-- name: Servidores web (despliegue escalonado)
-  hosts: web
+- name: Servidores web (blue y green)
+  hosts: web:green
   become: true
   serial: 1
   max_fail_percentage: 0
-  vars:
-    app_version: "v2"
   tasks:
     - name: Instalar nginx
       ansible.builtin.dnf:
         name: nginx
         state: present
 
-    - name: Pagina de inicio con version y nombre del servidor
+    - name: Pagina de inicio con version, color y servidor
       ansible.builtin.copy:
         dest: /usr/share/nginx/html/index.html
         content: |
-          <h1>{{ app_version }} - Hola desde {{ inventory_hostname }} ({{ private_ip }})</h1>
+          <h1>{{ app_version }} [{{ color }}] - Hola desde {{ inventory_hostname }} ({{ private_ip }})</h1>
         mode: "0644"
 
     - name: Arrancar y habilitar nginx
@@ -23,10 +21,6 @@
         name: nginx
         state: started
         enabled: true
-
-    - name: Pausa para observar el despliegue
-      ansible.builtin.pause:
-        seconds: 15
 
 - name: Balanceador
   hosts: lb
