@@ -24,3 +24,15 @@ variable "green_servers" {
   type        = set(string)
   default     = []
 }
+
+variable "blue_weight" {
+  description = "Peso del trafico hacia el target group blue (0-100)"
+  type        = number
+  default     = 100
+}
+
+variable "green_weight" {
+  description = "Peso del trafico hacia el target group green (0-100)"
+  type        = number
+  default     = 0
+}
