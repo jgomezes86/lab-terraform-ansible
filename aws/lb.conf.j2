@@ -1,0 +1,16 @@
+upstream backend {
+    zone backend 64k;
+{% for host in groups['web'] %}
+    server {{ hostvars[host].private_ip }}:80;
+{% endfor %}
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    location / {
+        proxy_pass http://backend;
+        proxy_set_header Host $host;
+    }
+}

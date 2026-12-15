@@ -8,3 +8,4 @@ ansible/inventory.ini
 
 # Variables locales (contienen mi IP)
 terraform.tfvars
+aws/inventory.ini
