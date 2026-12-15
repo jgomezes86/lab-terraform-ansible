@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform:
+    name: Terraform (fmt, validate, plan)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aws
+    env:
+      TF_VAR_my_ip: ${{ secrets.MY_IP }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+
+      - name: Clave SSH publica
+        run: mkdir -p ~/.ssh && echo "${{ vars.SSH_PUBLIC_KEY }}" > ~/.ssh/lab-aws.pub
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: Credenciales AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - name: terraform init
+        run: terraform init -input=false
+
+      - name: terraform validate
+        run: terraform validate
+
+      - name: terraform plan
+        run: terraform plan -input=false -no-color -lock-timeout=60s
+
+  ansible-lint:
+    name: Ansible lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar ansible-lint
+        run: pip install ansible-lint
+
+      - name: ansible-lint
+        run: ansible-lint aws/site.yml
