@@ -2,7 +2,9 @@
 .terraform/
 *.tfstate
 *.tfstate.*
-.terraform.lock.hcl
 
 # Generado por Terraform
 ansible/inventory.ini
+
+# Variables locales (contienen mi IP)
+terraform.tfvars
