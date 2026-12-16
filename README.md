@@ -1,5 +1,7 @@
 # Laboratorio Terraform + Ansible
 
+[![CI](https://github.com/jgomezes86/lab-terraform-ansible/actions/workflows/ci.yml/badge.svg)](https://github.com/jgomezes86/lab-terraform-ansible/actions/workflows/ci.yml)
+
 Despliegue automatizado de una web con **servidores nginx y un balanceador de carga**.
 **Terraform** crea la infraestructura y genera el inventario; **Ansible** configura los servidores.
 
@@ -8,7 +10,13 @@ El laboratorio tiene dos versiones:
 | Versión | Carpeta | Infraestructura | Coste |
 |---|---|---|---|
 | Local | `terraform/` + `ansible/` | Contenedores Docker (OrbStack) | Gratis |
-| AWS | `aws/` | Instancias EC2 reales en `eu-west-1` | Céntimos por hora |
+| AWS | `aws/` + `aws-bootstrap/` | EC2, Application Load Balancer y estado en S3, en `eu-west-1` | Céntimos por hora |
+
+La versión AWS incluye además:
+
+- **Estado remoto en S3** con versionado, cifrado y bloqueo nativo.
+- **CI con GitHub Actions**: `fmt`, `validate`, `plan` y `ansible-lint` en cada cambio, con acceso a AWS por **OIDC**, sin claves guardadas.
+- **Blue/green** de dos formas: con el nginx balanceador y con un **ALB** nativo con target groups por pesos.
 
 ---
 
@@ -79,7 +87,8 @@ cd terraform && terraform destroy
 
 ```mermaid
 flowchart LR
-    U[Usuario<br>Internet] -->|HTTP 80| LB[lab-lb<br>nginx balanceador]
+    U[Usuario<br>Internet] -->|HTTP 80| ALB[lab-alb<br>Application Load Balancer]
+    U -->|HTTP 80| LB[lab-lb<br>nginx balanceador]
     subgraph Blue[Entorno blue - v2]
         W1[web1]
         W2[web2]
@@ -89,23 +98,29 @@ flowchart LR
         G1[green1]
         G2[green2]
     end
+    ALB -->|peso blue_weight| Blue
+    ALB -.->|peso green_weight| Green
     LB -->|IP privada| Blue
     LB -.->|active_color=green| Green
 ```
 
 - Instancias **t4g.micro** (ARM) con **Amazon Linux 2023**, en la VPC por defecto de Irlanda.
-- **Grupo `lab-lb`**: HTTP abierto al público y SSH solo desde mi IP.
-- **Grupo `lab-web`**: HTTP **solo desde el grupo del balanceador** y SSH solo desde mi IP. Los servidores web no son accesibles directamente desde Internet.
-- Terraform se ejecuta con un **usuario IAM dedicado** (`terraform-lab`, perfil `terraform` del AWS CLI) con permisos limitados a EC2, nunca con la cuenta root.
+- Dos balanceadores, para comparar: el **nginx** configurado con Ansible y un **ALB** nativo de AWS.
+- **Grupo `lab-lb`** (nginx y ALB): HTTP abierto al público y SSH solo desde mi IP.
+- **Grupo `lab-web`**: HTTP **solo desde el grupo `lab-lb`** y SSH solo desde mi IP. Los servidores web no son accesibles directamente desde Internet.
+- Terraform se ejecuta con un **usuario IAM dedicado** (`terraform-lab`), con permisos limitados a EC2 y a los buckets de estado, nunca con la cuenta root. El perfil del AWS CLI se elige con `AWS_PROFILE`, no en el código, para que el mismo código funcione en local y en CI.
 
 ### Ficheros
 
 | Fichero | Contenido |
 |---|---|
-| `versions.tf` | Providers `aws` y `local`, región, perfil y etiquetas comunes |
-| `variables.tf` | Región, tipo de instancia, mi IP, servidores blue (`web_servers`) y green (`green_servers`) |
+| `../aws-bootstrap/main.tf` | Crea el bucket S3 del estado (se aplica una sola vez, con estado local) |
+| `backend.tf` | Estado remoto en S3 con bloqueo (`use_lockfile`) |
+| `versions.tf` | Providers `aws` y `local`, región y etiquetas comunes |
+| `variables.tf` | Región, tipo de instancia, mi IP, servidores blue (`web_servers`) y green (`green_servers`), pesos del ALB |
 | `ami.tf` | Búsqueda de la AMI más reciente de Amazon Linux 2023 ARM |
 | `main.tf` | Clave SSH, grupos de seguridad e instancias |
+| `alb.tf` | ALB, target groups blue y green con health checks, y listener con pesos |
 | `inventory.tf` + `inventory.tftpl` | Genera `inventory.ini` para Ansible a partir de las instancias creadas |
 | `site.yml` + `lb.conf.j2` | Playbook de Ansible y plantilla del balanceador |
 | `terraform.tfvars.example` | Ejemplo de variables locales (el `terraform.tfvars` real no se versiona) |
@@ -113,7 +128,14 @@ flowchart LR
 ### Uso
 
 ```bash
-cd aws
+export AWS_PROFILE=terraform
+
+# Una sola vez: crear el bucket del estado
+cd aws-bootstrap
+terraform init && terraform apply
+
+# Laboratorio
+cd ../aws
 cp terraform.tfvars.example terraform.tfvars   # poner aquí la IP pública propia
 ssh-keygen -t ed25519 -f ~/.ssh/lab-aws -N "" -C "lab-aws"
 
@@ -121,8 +143,11 @@ terraform init
 terraform apply
 ansible-playbook site.yml
 
-curl -s http://$(terraform output -raw lb_public_ip)
+curl -s http://$(terraform output -raw lb_public_ip)   # nginx
+curl -s http://$(terraform output -raw alb_dns)        # ALB
 ```
+
+El nombre del bucket incluye el ID de la cuenta de AWS; para usar el laboratorio en otra cuenta hay que cambiarlo en `aws-bootstrap/main.tf` y en `backend.tf`.
 
 ### Ejercicios realizados
 
@@ -144,11 +169,68 @@ ansible-playbook site.yml --limit lb -e active_color=blue            # rollback
 
 El cambio se verificó midiendo cada petición (código HTTP y tiempo de respuesta): todas respondieron `200` en unos 80 ms durante los dos cambios.
 
+### Blue/green y canary con ALB
+
+El listener del ALB reparte el tráfico entre los target groups blue y green según dos pesos. Cambiar de versión es cambiar dos números:
+
+```bash
+terraform apply -var blue_weight=90 -var green_weight=10    # canary: 10 % a green
+terraform apply -var blue_weight=0  -var green_weight=100   # cambio completo a green
+terraform apply -var blue_weight=100 -var green_weight=0    # rollback
+```
+
+Diferencias frente al nginx balanceador:
+
+| | nginx (Ansible) | ALB (Terraform) |
+|---|---|---|
+| Detección de fallos | Pasiva: al fallar una petición real | **Activa**: health check cada 10 s, aunque no haya tráfico |
+| Retirada de un servidor | Reintenta con otro y lo aparta unos segundos | Lo marca `unhealthy` y deja de enviarle tráfico |
+| Cambio de versión | Plantilla + recarga de nginx | Pesos del listener; permite canary |
+| Conexiones en curso | Recarga *graceful* de nginx | *Deregistration delay* (30 s) |
+
+Verificado: canary con un reparto aproximado de 90/10, cambio y rollback sin errores, y una instancia con nginx parado marcada `unhealthy` (`Target.FailedHealthChecks`) y retirada del tráfico.
+
 ### Limpieza
 
 ```bash
 cd aws && terraform destroy
 ```
+
+El bucket del estado no se destruye: tiene `prevent_destroy` para evitar perderlo por error.
+
+---
+
+## Estado remoto en S3
+
+El estado de Terraform se guarda en el bucket `tfstate-<cuenta>-lab`, no en el portátil:
+
+- **Versionado**: cada cambio del estado queda guardado y se puede recuperar una versión anterior.
+- **Cifrado** (SSE-S3) y **acceso público bloqueado**, porque el estado puede contener datos sensibles.
+- **Bloqueo nativo** con `use_lockfile = true` (Terraform 1.10+), sin tabla de DynamoDB. Terraform crea `terraform.tfstate.tflock` con una escritura condicional de S3; si ya existe, la escritura falla (`412 PreconditionFailed`) y la segunda ejecución se detiene con `Error acquiring the state lock`.
+- **`prevent_destroy`** en el bucket.
+
+El bucket se crea con una configuración aparte (`aws-bootstrap/`) que usa estado local: resuelve el problema de que el bucket del estado no puede guardar su propio estado.
+
+Verificado: con un `terraform destroy` esperando confirmación en una terminal, un `terraform plan` en otra falla con `Error acquiring the state lock`, mostrando quién tiene el bloqueo y desde cuándo.
+
+---
+
+## CI con GitHub Actions
+
+El workflow `.github/workflows/ci.yml` se ejecuta en cada `push` a `main` y en cada *pull request*:
+
+| Job | Pasos |
+|---|---|
+| Terraform | `terraform fmt -check`, credenciales AWS por OIDC, `init`, `validate`, `plan` |
+| Ansible lint | `ansible-lint aws/site.yml` |
+
+**Acceso a AWS sin claves (OIDC):**
+
+- GitHub pide en cada ejecución credenciales temporales (1 hora) para el rol `github-actions-lab-plan`.
+- La política de confianza del rol solo acepta tokens de este repositorio, identificado por sus **IDs inmutables** de propietario y repositorio.
+- El rol es de **solo lectura**: puede leer EC2 y el estado, y solo puede escribir el fichero de bloqueo. Puede hacer `plan`, nunca `apply`.
+
+Datos que no están en el código: la clave SSH pública (variable `SSH_PUBLIC_KEY`), el ARN del rol (variable `AWS_ROLE_ARN`) y la IP propia (secreto `MY_IP`, que GitHub oculta en los logs).
 
 ---
 
@@ -165,3 +247,8 @@ cd aws && terraform destroy
 - **Aviso de atributo obsoleto** (`network_interface`): aparecía al pasar el objeto completo de cada instancia a `templatefile`. Solucionado pasando solo los atributos necesarios (`public_ip` y `private_ip`).
 - **Prioridad de variables en Ansible**: una variable definida en el play tenía prioridad sobre la del inventario e impedía que blue y green mostraran versiones distintas. Solucionado definiendo `app_version` por grupo en el inventario.
 - **Datos locales fuera del repositorio**: `terraform.tfvars` (contiene la IP propia), `inventory.ini` y el estado se excluyen con `.gitignore`, mientras que `.terraform.lock.hcl` **sí** se versiona para fijar las versiones de los providers.
+
+### CI y OIDC
+
+- **`Not authorized to perform sts:AssumeRoleWithWebIdentity`**: el proveedor OIDC y el rol estaban bien configurados, pero la condición esperaba `repo:jgomezes86/lab-terraform-ansible:*`. Un paso de diagnóstico que mostraba los *claims* del token (sin el token) reveló que GitHub enviaba el `sub` con IDs inmutables: `repo:jgomezes86@<id>/lab-terraform-ansible@<id>:ref:refs/heads/main`. Solucionado ajustando la condición a ese formato, que además es más seguro: un repositorio nuevo con el mismo nombre no puede asumir el rol.
+- **El perfil del AWS CLI fijado en el código** rompía la ejecución en CI, donde no existe. Solucionado quitando `profile` de `backend.tf` y del provider, y usando `AWS_PROFILE` en local.
