@@ -33,7 +33,7 @@ module "web" {
 
   name           = "dev"
   instance_count = 1
-  app_version    = "v3"
+  app_version    = "v4"
 }
 
 output "alb_dns" {
