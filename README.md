@@ -5,18 +5,20 @@
 Despliegue automatizado de una web con **servidores nginx y un balanceador de carga**.
 **Terraform** crea la infraestructura y genera el inventario; **Ansible** configura los servidores.
 
-El laboratorio tiene dos versiones:
+El laboratorio tiene tres partes:
 
-| Versión | Carpeta | Infraestructura | Coste |
+| Parte | Carpeta | Infraestructura | Coste |
 |---|---|---|---|
 | Local | `terraform/` + `ansible/` | Contenedores Docker (OrbStack) | Gratis |
 | AWS | `aws/` + `aws-bootstrap/` | EC2, Application Load Balancer y estado en S3, en `eu-west-1` | Céntimos por hora |
+| Módulo y entornos | `modules/` + `envs/` | Módulo reutilizable con ALB y Auto Scaling Group, entornos dev y prod | Céntimos por hora |
 
 La versión AWS incluye además:
 
 - **Estado remoto en S3** con versionado, cifrado y bloqueo nativo.
 - **CI con GitHub Actions**: `fmt`, `validate`, `plan` y `ansible-lint` en cada cambio, con acceso a AWS por **OIDC**, sin claves guardadas.
 - **Blue/green** de dos formas: con el nginx balanceador y con un **ALB** nativo con target groups por pesos.
+- **Módulo reutilizable** con entornos dev y prod, y **despliegues sin corte** con Auto Scaling Group e *instance refresh*, comprobados midiendo cada petición.
 
 ---
 
@@ -234,6 +236,81 @@ Datos que no están en el código: la clave SSH pública (variable `SSH_PUBLIC_K
 
 ---
 
+## Módulo reutilizable y entornos dev/prod
+
+La infraestructura se escribe una sola vez en el módulo `modules/web-stack` y se reutiliza en dos entornos con parámetros distintos:
+
+```
+modules/web-stack/   módulo: ALB, grupos de seguridad, launch template y Auto Scaling Group
+envs/dev/            1 servidor, estado en envs/dev/terraform.tfstate
+envs/prod/           2 servidores, estado en envs/prod/terraform.tfstate
+```
+
+```mermaid
+flowchart LR
+    M[modules/web-stack] --> D[envs/dev<br>instance_count = 1]
+    M --> P[envs/prod<br>instance_count = 2]
+    D --> SD[(S3<br>envs/dev/terraform.tfstate)]
+    P --> SP[(S3<br>envs/prod/terraform.tfstate)]
+```
+
+### El módulo
+
+| Entrada | Descripción |
+|---|---|
+| `name` | Nombre del entorno; prefijo de todos los recursos |
+| `instance_count` | Número de servidores web |
+| `instance_type` | Tipo de instancia (por defecto `t4g.micro`) |
+| `app_version` | Versión que muestra la página (por defecto `v1`) |
+
+Salidas: `alb_dns` y `asg_name`.
+
+Diseño:
+
+- **Launch template** con `user_data`: cada instancia instala nginx al arrancar. No hace falta Ansible ni SSH.
+- **Sin SSH**: los servidores solo aceptan HTTP desde el ALB.
+- **IMDSv2 obligatorio** (`http_tokens = "required"`), como recomiendan los benchmarks CIS.
+- **Auto Scaling Group** repartido entre zonas de disponibilidad, que registra sus instancias en el target group y sustituye las que fallan los health checks del ALB (`health_check_type = "ELB"`).
+- **Instance refresh** al cambiar el launch template: `min_healthy_percentage = 100` y `max_healthy_percentage = 200`. AWS lanza la instancia nueva, espera a que esté sana y solo entonces retira la vieja.
+
+### Uso
+
+```bash
+export AWS_PROFILE=terraform
+
+cd envs/dev
+terraform init
+terraform apply
+curl -s http://$(terraform output -raw alb_dns)
+
+# Seguimiento de un despliegue
+aws autoscaling describe-instance-refreshes --auto-scaling-group-name dev-asg \
+  --query 'InstanceRefreshes[0].[Status,PercentageComplete,StatusReason]' --output table
+```
+
+Cada entorno tiene su propio estado: un `terraform destroy` en `envs/dev` no puede afectar a prod.
+
+### Despliegues sin corte: medición
+
+Se desplegó una versión nueva en dev con un bucle que hacía una petición cada 2 segundos al ALB, registrando el código HTTP:
+
+| Método | Corte de servicio | Por qué |
+|---|---|---|
+| Sustitución por defecto de Terraform | ≥ 36 s (`503` y `502`) | Destruye la instancia vieja antes de crear la nueva |
+| `create_before_destroy` | ~32 s (`502`) | Crea antes de destruir, pero retira la vieja sin esperar a que la nueva esté sana |
+| **ASG con instance refresh** | **0 s** | Las dos versiones conviven hasta que la nueva pasa los health checks |
+
+Con el ASG, durante el cambio de v3 a v4 todas las respuestas fueron `200`: primero solo v3, después una mezcla de v3 y v4, y al final solo v4.
+
+### Limpieza
+
+```bash
+cd envs/dev && terraform destroy
+cd ../prod && terraform destroy
+```
+
+---
+
 ## Problemas resueltos
 
 ### Versión local
@@ -252,3 +329,9 @@ Datos que no están en el código: la clave SSH pública (variable `SSH_PUBLIC_K
 
 - **`Not authorized to perform sts:AssumeRoleWithWebIdentity`**: el proveedor OIDC y el rol estaban bien configurados, pero la condición esperaba `repo:jgomezes86/lab-terraform-ansible:*`. Un paso de diagnóstico que mostraba los *claims* del token (sin el token) reveló que GitHub enviaba el `sub` con IDs inmutables: `repo:jgomezes86@<id>/lab-terraform-ansible@<id>:ref:refs/heads/main`. Solucionado ajustando la condición a ese formato, que además es más seguro: un repositorio nuevo con el mismo nombre no puede asumir el rol.
 - **El perfil del AWS CLI fijado en el código** rompía la ejecución en CI, donde no existe. Solucionado quitando `profile` de `backend.tf` y del provider, y usando `AWS_PROFILE` en local.
+
+### Módulo y entornos
+
+- **Un cambio en el módulo afecta a todos los entornos**: al añadir `app_version` al texto de la página, el `user_data` cambió también para prod aunque su configuración no se tocara, de modo que el siguiente `apply` en prod sustituiría sus servidores. Lección: probar en dev no basta si prod usa el mismo módulo sin versionar. La solución es fijar la versión del módulo en cada entorno con etiquetas de Git.
+- **`create_before_destroy` no evita el corte**: Terraform da un recurso por creado en cuanto AWS lo confirma, no cuando pasa los health checks. La instancia nueva quedaba registrada como `initial` mientras se retiraba la vieja; sin destinos sanos, el ALB enviaba el tráfico a la nueva, que aún instalaba nginx, y respondía `502`. Solucionado con un Auto Scaling Group e instance refresh, que sí espera a los health checks.
+- **Las `default_tags` del provider no llegan a las instancias que lanza un ASG.** Se añaden en el launch template con `tag_specifications`.
